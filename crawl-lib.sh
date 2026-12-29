@@ -3,6 +3,20 @@ set -eo pipefail
 
 BROWSERTRIX_IMAGE="${BROWSERTRIX_IMAGE:-webrecorder/browsertrix-crawler:latest}"
 
+# Browsertrix exits with this code when it hits the `rateLimitInterruptCount`
+# option in the crawl config:
+# https://crawler.docs.browsertrix.com/user-guide/exit-codes/
+RATE_LIMITED_EXIT_CODE=18
+
+# How long to wait (in seconds) before resuming a crawl that was interrupted.
+RETRY_PAUSE="${RETRY_PAUSE:-60}"
+# If we were rate limited, start with this pause instead and double it each time
+# the crawl is rate limited again, up to a maximum.
+RATE_LIMIT_PAUSE="${RATE_LIMIT_PAUSE:-300}"
+RATE_LIMIT_MAX_PAUSE="${RATE_LIMIT_MAX_PAUSE:-1800}"
+# Give up on the crawl after being rate limited this many times.
+RATE_LIMIT_MAX_EXITS="${RATE_LIMIT_MAX_EXITS:-5}"
+
 # Any preliminary stuff we want to make sure is done before starting a crawl.
 function prepare() {
     docker pull "${BROWSERTRIX_IMAGE}"
@@ -37,16 +51,22 @@ function do_crawl() {
     mkdir -p "${state_path}"
     cp "${input_config}" "${crawl_config}"
 
+    pause="${RETRY_PAUSE}"
+    rate_limit_pause="${RATE_LIMIT_PAUSE}"
+    rate_limit_exits=0
+
     # TODO: should use `--restartsOnError` and check exit code and endlessly
     # restart instead of the current approach.
     for i in {1..10}; do
         if [[ "${i}" == "1" ]]; then
             echo "Starting crawl ${collection}"
         else
-            echo "Pausing beteen tries..."
-            sleep 60
+            echo "Pausing ${pause} seconds between tries..."
+            sleep "${pause}"
             echo "Resuming crawl ${collection} (try #${i})"
         fi
+
+        crawl_status=0
 
         # Currently using `--attach` instead of `--tty`; not totally sure if
         # the latter would be better or have problematic edge cases.
@@ -74,7 +94,7 @@ function do_crawl() {
             --saveState always \
             | grep --line-buffered -E 'crawlStatus|"logLevel":\s?"error"' \
             | pretty_format_crawl_log \
-            || true
+            || crawl_status="${PIPESTATUS[0]}"
 
         last_log="$(ls -tr "${crawl_output}/logs/" | tail -n 1)"
         logfile="${crawl_output}/logs/${last_log}"
@@ -87,11 +107,27 @@ function do_crawl() {
         # using those instead of the last log lines?
         # https://crawler.docs.browsertrix.com/user-guide/exit-codes/
         interrupted="$(tail -n 3 "${logfile}" | grep -i 'crawl status: interrupted' || true)"
-        if [[ -n "${interrupted}" ]]; then
+        if [[ -n "${interrupted}" || "${crawl_status}" == "${RATE_LIMITED_EXIT_CODE}" ]]; then
             last_state="$(ls -tr "${state_path}" | tail -n 1)"
             crawl_config="${crawl_output}/crawls/${last_state}"
 
-            echo "${collection} was interrupted!"
+            if [[ "${crawl_status}" == "${RATE_LIMITED_EXIT_CODE}" ]]; then
+                rate_limit_exits=$((rate_limit_exits + 1))
+                echo "${collection} was rate limited! (${rate_limit_exits} of ${RATE_LIMIT_MAX_EXITS} times)"
+                if (( rate_limit_exits >= RATE_LIMIT_MAX_EXITS )); then
+                    echo "Giving up on ${collection}: rate limited too many times."
+                    return 1
+                fi
+
+                pause="${rate_limit_pause}"
+                rate_limit_pause=$((rate_limit_pause * 2))
+                if (( rate_limit_pause > RATE_LIMIT_MAX_PAUSE )); then
+                    rate_limit_pause="${RATE_LIMIT_MAX_PAUSE}"
+                fi
+            else
+                echo "${collection} was interrupted!"
+                pause="${RETRY_PAUSE}"
+            fi
             echo ""
         else
             return 0

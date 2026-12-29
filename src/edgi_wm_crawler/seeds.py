@@ -128,6 +128,10 @@ def format_browsertrix(urls: Iterable[str], *, workers: int = 4, **options: Any)
         'rateLimitOnMatch': [
             'THIS SHOULD NOT MATCH ~ANYTHING~ AND IS HERE TO DISABLE RATE LIMIT RULES:200'
         ],
+        # Exit if we get this many rate limited responses in 5 minutes with no
+        # successful page in between. `crawl-lib.sh` handles waiting a while and
+        # then resuming the crawl.
+        'rateLimitInterruptCount': 10,
 
         **options,
         'warcinfo': {
